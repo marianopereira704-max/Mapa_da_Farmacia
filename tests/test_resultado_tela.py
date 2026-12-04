@@ -130,6 +130,81 @@ def test_arquivo_faltando_avisa_qual(abrir, dados, arquivo, aviso):
     assert "Faturamento da gôndola" not in _textos(at)
 
 
+# ---- Vários meses do "depois" ----
+
+def _mes_completo(pasta: Path, mes: str, vendidas: int) -> None:
+    _planilha(pasta / f"retrato_vendas_{mes}.xlsx", ["CodigoBarras", "Quantidade", "Variável de Análise"], [
+        ["7891000000011", vendidas, vendidas * 10],
+    ])
+    _planilha(pasta / f"estoque_atualizado_{mes}.xlsx", ["Id lojas", "Cód. barras", "Unidades em estoque"], [
+        ["0000", "7891000000011", 3],
+    ])
+
+
+def _mes_do_seletor(at: AppTest) -> str:
+    return next(s for s in at.selectbox if s.label == "Mês do depois").value
+
+
+def test_ciclo_antigo_vira_um_mes_e_mostra_a_evolucao(abrir):
+    at = abrir()
+    texto = _textos(at)
+    assert "Evolução mês a mês" in texto and "Outubro 2026" in texto
+    assert _mes_do_seletor(at) == "2026-10"
+
+
+def test_mes_incompleto_aparece_e_o_seletor_abre_no_ultimo_completo(abrir, dados):
+    pasta = dados / "0000" / "2026-09"
+    _planilha(pasta / "retrato_vendas_2026-11.xlsx", ["CodigoBarras", "Quantidade", "Variável de Análise"], [
+        ["7891000000011", 5, 50],
+    ])
+    at = abrir()
+    assert "Falta Estoque atualizado" in _textos(at)
+    assert _mes_do_seletor(at) == "2026-10"
+
+
+def test_mes_incompleto_escolhido_avisa_o_que_falta(abrir, dados):
+    pasta = dados / "0000" / "2026-09"
+    _planilha(pasta / "estoque_atualizado_2026-11.xlsx", ["Id lojas", "Cód. barras", "Unidades em estoque"], [
+        ["0000", "7891000000011", 3],
+    ])
+    at = abrir(**{f"resultado_mes::{CICLO}": "2026-11"})
+    assert any("Retrato de Vendas" in i.value and "Novembro 2026" in i.value for i in at.info)
+    assert "Faturamento da gôndola" not in _textos(at)
+
+
+def test_cada_mes_tem_o_proprio_depois(abrir, dados):
+    _mes_completo(dados / "0000" / "2026-09", "2026-11", 7)
+    at = abrir()
+    assert _mes_do_seletor(at) == "2026-11"
+    assert "7 un · R$ 70" in _textos(at)
+    at = abrir(**{f"resultado_mes::{CICLO}": "2026-10"})
+    assert "20 un · R$ 200" in _textos(at)
+
+
+def test_marca_mes_parcial_e_mes_da_execucao(abrir, dados):
+    pasta = dados / "0000" / "2026-09"
+    _mes_completo(pasta, "2026-09", 4)
+    (pasta / "metadata.json").write_text(json.dumps({
+        "consultor": "Teste",
+        "resultado_meses": {"2026-09": {"inicio": "2026-09-15", "fim": "2026-09-30", "origem": "informado"}},
+    }), encoding="utf-8")
+    at = abrir(**{f"resultado_mes::{CICLO}": "2026-09"})
+    texto = _textos(at)
+    assert "Mês da execução" in texto and "Parcial: 15/09 a 30/09" in texto
+    assert "vendas de 15/09/2026 a 30/09/2026" in texto
+
+
+def test_quadro_de_evolucao_mostra_variacao_e_o_que_falta():
+    html = tela.evolucao_html([
+        {"mes": "Dezembro 2026", "marcas": [], "antes": 1000.0, "depois": 1200.0, "falta": []},
+        {"mes": "Janeiro 2027", "marcas": ["Parcial: 01/01 a 15/01"], "antes": 1000.0, "depois": 400.0, "falta": []},
+        {"mes": "Fevereiro 2027", "marcas": [], "antes": None, "depois": None, "falta": ["Estoque atualizado"]},
+    ])
+    assert "+R$ 200 · +20,0%" in html and "mdf-ra-positivo" in html
+    assert "−R$ 600 · −60,0%" in html and "Parcial: 01/01 a 15/01" in html
+    assert "Falta Estoque atualizado" in html
+
+
 # ---- Peças de texto ----
 
 def _resultado(unidades_depois, faturamento_depois) -> ra.ResultadoAcao:

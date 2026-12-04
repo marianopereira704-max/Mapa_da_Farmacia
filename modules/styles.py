@@ -595,6 +595,8 @@ def aplicar_estilo() -> None:
         .mdf-ra-tabela td.mdf-ra-positivo {{ color: {config.COR_VERDE_TEXTO}; }}
         .mdf-ra-tabela td.mdf-ra-negativo {{ color: {config.COR_VERMELHO_TEXTO}; }}
         .mdf-ra-tabela td.mdf-ra-suave {{ color: {config.COR_TEXTO_SECUNDARIO}; }}
+        [data-testid="stMarkdownContainer"] .mdf-ra-tabela.mdf-ra-evolucao {{ min-width: 520px; }}
+        .mdf-ra-marca {{ margin-left: 6px; font-size: 11px; font-weight: 600; vertical-align: middle; }}
         .mdf-ra-produto {{ font-weight: 600; }}
         .mdf-ra-tabela td.mdf-ra-forte {{ font-weight: 700; }}
         div[data-testid="stMarkdownContainer"] p.mdf-ra-vazio {{ margin: 8px 0; padding: 32px 16px; text-align: center; font-size: 14px; color: {config.COR_TEXTO_SECUNDARIO}; background: #FFFFFF; border-radius: 12px; }}

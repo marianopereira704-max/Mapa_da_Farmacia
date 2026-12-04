@@ -18,6 +18,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import config
+from modules import meses_resultado
 from modules.file_resolver import _normalizar_nome
 from modules.storage.base import OneDriveStorage, StorageError
 
@@ -83,9 +84,11 @@ def _identificar_chave_arquivo(nome_arquivo: str, mapa_basename_exato: dict[str,
     if chave_exata:
         return chave_exata
 
-    for basename_norm, chave in mapa_basename_exato.items():
+    # O nome mais longo vence: "estoque_atualizado_2026_12" contém "estoque"
+    # e "estoque_atualizado", e é o segundo.
+    for basename_norm in sorted(mapa_basename_exato, key=len, reverse=True):
         if basename_norm in base_norm:
-            return chave
+            return mapa_basename_exato[basename_norm]
     return None
 
 
@@ -174,7 +177,7 @@ def descobrir_inventario_e_assinaturas(storage: OneDriveStorage) -> tuple[dict, 
 
         loja, ciclo, nome_arquivo = partes[0], partes[1], partes[-1]
         ciclo_info = inventario.setdefault(loja, {}).setdefault(
-            ciclo, {"arquivos": set(), "metadata": None}
+            ciclo, {"arquivos": set(), "metadata": None, "arquivos_resultado": []}
         )
         itens_por_ciclo.setdefault((loja, ciclo), []).append((caminho, versao))
 
@@ -185,6 +188,10 @@ def descobrir_inventario_e_assinaturas(storage: OneDriveStorage) -> tuple[dict, 
         chave_arquivo = _identificar_chave_arquivo(nome_arquivo, mapa_basename)
         if chave_arquivo:
             ciclo_info["arquivos"].add(chave_arquivo)
+        if chave_arquivo in meses_resultado.CHAVES:
+            # Um por mês: a lista "Já enviados" do Upload separa por mês (ver
+            # modules/meses_resultado.py).
+            ciclo_info["arquivos_resultado"].append((nome_arquivo, caminho))
 
     for (loja, ciclo), itens in itens_por_ciclo.items():
         inventario[loja][ciclo]["assinatura"] = _assinatura(itens)

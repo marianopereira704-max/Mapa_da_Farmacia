@@ -44,6 +44,7 @@ import modules.data_loader as dl
 import modules.image_utils as image_utils
 import modules.inventario as inventario
 import modules.lojas_api as lojas_api
+import modules.meses_resultado as mr
 import modules.pdf_export as pdf_export
 import modules.resultado_acao as ra
 import modules.resultado_tela as resultado_tela
@@ -255,40 +256,63 @@ def _carregar_preview_modelo(_storage, caminho_ciclo: str, variante: str, assina
 
 @st.cache_data(ttl=600, show_spinner="Carregando resultado da ação...")
 def _carregar_dados_resultado_acao(_storage, caminho_ciclo: str, assinatura: str) -> dict:
-    """Carrega os dados necessários para a feature Resultado da ação (Aba
-    3 — Conferência). Só monta os DataFrames quando os DOIS arquivos
-    "depois" (Retrato de Vendas + Estoque atualizado) já foram enviados:
-    sem o Estoque atualizado não dá para saber como a loja terminou o mês,
-    então a feature não é exibida parcialmente.
+    """Carrega os dados da feature Resultado da ação (Aba 3 — Conferência),
+    um mês do "depois" por vez (ver modules/meses_resultado.py). Um mês só
+    tem DataFrames quando os DOIS arquivos dele (Retrato de Vendas + Estoque
+    atualizado) foram enviados: sem o Estoque atualizado não dá para saber
+    como a loja terminou o mês.
 
     Retorna um dict:
-      "retrato_presente" / "estoque_atualizado_presente": bool — pra UI
-        avisar especificamente qual arquivo falta, se algum faltar (não é
-        erro, é um estado esperado até o consultor enviar).
-      "retrato_df" / "estoque_resultado_df" / "estoque_atualizado_df":
-        None enquanto algum dos dois não foi enviado.
-      "periodo": (início, fim) lido do próprio Retrato, ou None se o arquivo
-        não tiver o período.
+      "meses": {mês: {"arquivos": {chave: ArquivoMes}, "retrato_df",
+        "estoque_atualizado_df" (None se falta arquivo), "periodo": (início,
+        fim) ou None}}, do mais antigo ao mais novo.
+      "estoque_resultado_df": o "antes", None se nenhum mês está completo.
+
+    O metadata.json é lido aqui, e não da sessão, porque decide o mês dos
+    arquivos legados e o período de cada mês; a `assinatura` muda quando ele
+    muda.
     """
-    arq_retrato = localizar_arquivo(_storage, caminho_ciclo, config.FILE_SPECS["retrato_vendas"], "retrato_vendas")
-    arq_estoque_atualizado = localizar_arquivo(
-        _storage, caminho_ciclo, config.FILE_SPECS["estoque_atualizado"], "estoque_atualizado"
+    try:
+        itens = _storage.listar_pasta(caminho_ciclo)
+    except ArquivoNaoEncontradoError:
+        itens = []
+    try:
+        metadata = json.loads(_storage.ler_arquivo_bytes(f"{caminho_ciclo}/{inventario.NOME_ARQUIVO_METADATA}"))
+        if not isinstance(metadata, dict):
+            metadata = {}
+    except ArquivoNaoEncontradoError:
+        metadata = {}
+    except ValueError:
+        metadata = {}
+
+    mes_planograma = caminho_ciclo.split("/")[-1]
+    meses = mr.meses_do_ciclo(
+        [(item.nome, item.caminho_completo) for item in itens if not item.e_pasta], metadata, mes_planograma
     )
 
-    dados = {
-        "retrato_presente": arq_retrato is not None,
-        "estoque_atualizado_presente": arq_estoque_atualizado is not None,
-        "retrato_df": None,
-        "estoque_resultado_df": None,
-        "estoque_atualizado_df": None,
-        "periodo": None,
-    }
-    if arq_retrato is not None and arq_estoque_atualizado is not None:
-        arq_estoque = localizar_arquivo(_storage, caminho_ciclo, config.FILE_SPECS["estoque"], "estoque")
-        dados["retrato_df"] = dl.carregar_retrato_vendas(io.BytesIO(arq_retrato.conteudo))
-        dados["estoque_resultado_df"] = dl.carregar_estoque_resultado(io.BytesIO(arq_estoque.conteudo))
-        dados["estoque_atualizado_df"] = dl.carregar_estoque_atualizado_resultado(io.BytesIO(arq_estoque_atualizado.conteudo))
-        dados["periodo"] = dl.extrair_periodo_retrato(io.BytesIO(arq_retrato.conteudo))
+    dados = {"meses": {}, "estoque_resultado_df": None}
+    for mes, arquivos in meses.items():
+        info = {"arquivos": arquivos, "retrato_df": None, "estoque_atualizado_df": None, "periodo": None}
+        dados["meses"][mes] = info
+        if mr.faltando(arquivos):
+            continue
+        try:
+            if dados["estoque_resultado_df"] is None:
+                arq_estoque = localizar_arquivo(_storage, caminho_ciclo, config.FILE_SPECS["estoque"], "estoque")
+                dados["estoque_resultado_df"] = dl.carregar_estoque_resultado(io.BytesIO(arq_estoque.conteudo))
+            retrato = arquivos[mr.RETRATO]
+            conteudo_retrato = _storage.ler_arquivo_bytes(retrato.caminho)
+            info["retrato_df"] = dl.carregar_retrato_vendas(io.BytesIO(conteudo_retrato))
+            info["estoque_atualizado_df"] = dl.carregar_estoque_atualizado_resultado(
+                io.BytesIO(_storage.ler_arquivo_bytes(arquivos[mr.ESTOQUE_ATUALIZADO].caminho))
+            )
+        except dl.PlanilhaInvalidaError as e:
+            raise dl.PlanilhaInvalidaError(f"{styles.mes_legivel(mes)}: {e}") from e
+        info["periodo"] = (
+            mr.periodo_registrado(metadata, mes, retrato.legado)
+            or dl.extrair_periodo_retrato(io.BytesIO(conteudo_retrato))
+            or mr.primeiro_e_ultimo_dia(mes)
+        )
     return dados
 
 
@@ -386,19 +410,71 @@ def _controles_paginacao(chave_pagina: str, pagina_atual: int, total_paginas: in
 # Resultado da ação (Aba 3 — Conferência) — renderização
 # ---------------------------------------------------------------------------
 
-def _periodo_depois(periodo_arquivo, metadata_ciclo: dict | None) -> tuple[str, date]:
-    """(rótulo, último dia) do período do "depois". O que vem do próprio
-    Retrato tem prioridade. Ciclos enviados antes de o período ser lido do
-    arquivo só têm "retrato_vendas_ano_mes", que era o mês do ENVIO."""
-    metadata_ciclo = metadata_ciclo or {}
-    if periodo_arquivo:
-        return f"vendas de {periodo_arquivo[0]:%d/%m} a {periodo_arquivo[1]:%d/%m}", periodo_arquivo[1]
-    periodo = metadata_ciclo.get("retrato_vendas_periodo")
-    rotulo = _rotulo_periodo_retrato(periodo) if periodo else None
-    if rotulo:
-        return f"vendas de {rotulo}", date.fromisoformat(periodo["fim"])
-    ano_mes = metadata_ciclo.get("retrato_vendas_ano_mes") or date.today().strftime("%Y-%m")
-    return f"vendas de {styles.mes_legivel(ano_mes)}", date.today()
+def _rotulo_periodo(inicio: date, fim: date) -> str:
+    """'Dezembro 2026' para um mês inteiro; '01/12/2026 a 15/12/2026' para
+    o resto."""
+    if mr.e_mes_inteiro(inicio, fim):
+        return styles.mes_legivel(inicio.strftime("%Y-%m"))
+    return f"{inicio:%d/%m/%Y} a {fim:%d/%m/%Y}"
+
+
+def _marcas_do_mes(mes: str, mes_planograma: str, periodo) -> list[str]:
+    marcas = []
+    if mes == mes_planograma:
+        marcas.append("Mês da execução")
+    if periodo and not mr.e_mes_inteiro(*periodo):
+        marcas.append(f"Parcial: {periodo[0]:%d/%m} a {periodo[1]:%d/%m}")
+    return marcas
+
+
+_ROTULO_FALTA = {mr.RETRATO: "Retrato de Vendas", mr.ESTOQUE_ATUALIZADO: "Estoque atualizado"}
+
+
+def _rotulo_opcao_mes(mes: str, info: dict) -> str:
+    falta = mr.faltando(info["arquivos"])
+    rotulo = styles.mes_legivel(mes)
+    if falta:
+        rotulo += " · falta " + " e ".join(_ROTULO_FALTA[c] for c in falta)
+    return rotulo
+
+
+@st.dialog("Remover mês do resultado")
+def _dialog_remover_mes(caminho_ciclo: str, mes: str, arquivos: dict) -> None:
+    """Apaga o Retrato e o Estoque atualizado de um mês do "depois" (envio no
+    mês errado, por exemplo) e tira o período dele do metadata.json."""
+    nomes = " e ".join(_ROTULO_FALTA[c] for c in mr.CHAVES if c in arquivos)
+    st.write(
+        f"Isso apaga **{nomes}** de **{styles.mes_legivel(mes)}** desta loja. "
+        "Os outros meses não mudam. Não dá para desfazer."
+    )
+    c1, c2 = st.columns(2)
+    if c1.button("Remover", type="primary", key="resultado_remover_confirmar", width="stretch"):
+        falhas = []
+        for arquivo in arquivos.values():
+            try:
+                storage.apagar_arquivo(arquivo.caminho)
+            except StorageError as e:
+                falhas.append(str(e))
+        caminho_metadata = f"{caminho_ciclo}/{inventario.NOME_ARQUIVO_METADATA}"
+        try:
+            metadata = json.loads(storage.ler_arquivo_bytes(caminho_metadata))
+            if isinstance(metadata, dict):
+                mr.esquecer_mes(metadata, mes, any(a.legado for a in arquivos.values()))
+                storage.escrever_arquivo_bytes(
+                    caminho_metadata, json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8")
+                )
+        except ArquivoNaoEncontradoError:
+            pass
+        except (StorageError, ValueError) as e:
+            falhas.append(f"metadata.json: {e}")
+        st.session_state["versao_cache"] += 1
+        if falhas:
+            st.session_state["_resultado_falha_remocao"] = falhas
+        else:
+            st.toast(f"{styles.mes_legivel(mes)} removido.", icon=":material/check_circle:")
+        st.rerun()
+    if c2.button("Cancelar", key="resultado_remover_cancelar", width="stretch"):
+        st.rerun()
 
 
 @st.fragment
@@ -493,14 +569,12 @@ def _atualizar_metadata_ciclo(
     valor não-vazio foi informado neste envio — um envio sem consultor
     preenchido não apaga o consultor registrado por um envio anterior.
 
-    Quando um Retrato de Vendas foi enviado (`retrato_periodo`, ver
-    _montar_periodo_retrato), grava o período de VENDAS do arquivo — lido
-    do próprio arquivo ou informado pelo consultor no pop-up — em
-    'retrato_vendas_ano_mes' (mês do início) e 'retrato_vendas_periodo'
-    (datas exatas + origem). É isso que a feature Resultado da ação (Aba
-    3) mostra como o mês "depois" do comparativo (ver aba_conf). Antes
-    era carimbado o mês do ENVIO, que costuma ser o mês seguinte ao das
-    vendas (Retrato de um mês fechado é enviado no começo do outro)."""
+    Quando um Retrato de Vendas foi enviado (`retrato_periodo`: {"mes",
+    "inicio", "fim", "origem"}), grava o período de vendas dele em
+    "resultado_meses"[mês] (ver modules/meses_resultado.py). As chaves
+    antigas 'retrato_vendas_ano_mes'/'retrato_vendas_periodo' não são mais
+    gravadas: elas dão o mês dos arquivos legados, e mudá-las mudaria o mês
+    de um arquivo que já está lá."""
     caminho = f"{loja}/{ano_mes}/{inventario.NOME_ARQUIVO_METADATA}"
     metadata_atual = {}
     try:
@@ -515,98 +589,96 @@ def _atualizar_metadata_ciclo(
     # relatório mensal, que converte pra horário de Brasília).
     metadata_atual["enviado_em"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if retrato_periodo:
-        metadata_atual["retrato_vendas_ano_mes"] = retrato_periodo["ano_mes"]
-        metadata_atual["retrato_vendas_periodo"] = {
-            chave: retrato_periodo[chave] for chave in ("inicio", "fim", "origem")
-        }
+        mr.registrar_periodo(metadata_atual, retrato_periodo["mes"], retrato_periodo)
 
     conteudo = json.dumps(metadata_atual, ensure_ascii=False, indent=2).encode("utf-8")
     storage.escrever_arquivo_bytes(caminho, conteudo)
 
 
 # ---------------------------------------------------------------------------
-# Período de vendas do Retrato de Vendas
+# Mês do "depois" (Retrato de Vendas e Estoque atualizado) no Upload
 # ---------------------------------------------------------------------------
 
-def _montar_periodo_retrato(inicio: date, fim: date, origem: str) -> dict:
-    """origem: "arquivo" (lido de "Filtros aplicados") ou "informado"
-    (escolhido pelo consultor no pop-up, quando o arquivo não tem)."""
+def _ler_metadata_ciclo(caminho_ciclo: str) -> dict:
+    try:
+        metadata = json.loads(storage.ler_arquivo_bytes(f"{caminho_ciclo}/{inventario.NOME_ARQUIVO_METADATA}"))
+    except (StorageError, ValueError):
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _fechar_dialog_mes_resultado() -> None:
+    st.session_state.pop("_upload_pedir_mes_resultado", None)
+
+
+@st.dialog("De qual mês são estes arquivos?", on_dismiss=_fechar_dialog_mes_resultado)
+def _dialog_mes_resultado(pedido: dict) -> None:
+    """Aberto em todo envio de Retrato de Vendas ou Estoque atualizado: cada
+    mês do "depois" tem o seu par de arquivos. Já vem marcado com o mês lido
+    do Retrato (ou o sugerido, ver meses_resultado.mes_sugerido). Nada foi
+    gravado ainda: confirmar reenvia o lote inteiro sozinho, já com o mês;
+    cancelar (ou fechar pelo X) não envia nada."""
+    st.write(
+        f"Arquivos: **{pedido['arquivos']}**. Cada mês depois do planograma tem o seu "
+        "Retrato de Vendas e o seu Estoque atualizado, e todos são comparados com o mesmo Antes."
+    )
+    if pedido.get("aviso"):
+        st.warning(pedido["aviso"])
+    opcoes = mr.opcoes_de_mes(pedido["mes_planograma"], selecao_loja.mes_atual())
+    mes_escolhido = st.selectbox(
+        "Mês das vendas", opcoes, index=opcoes.index(pedido["sugerido"]), format_func=styles.mes_legivel,
+        help="A partir do mês do planograma. Meses anteriores não valem como \"depois\".",
+    )
+    c1, c2 = st.columns(2)
+    if c1.button("Confirmar e enviar", type="primary", key="resultado_mes_confirmar", width="stretch"):
+        _fechar_dialog_mes_resultado()
+        st.session_state["_upload_mes_resultado_informado"] = mes_escolhido
+        st.session_state["_upload_reenviar"] = True
+        st.rerun()
+    if c2.button("Cancelar", key="resultado_mes_cancelar", width="stretch"):
+        _fechar_dialog_mes_resultado()
+        st.rerun()
+
+
+def _pedido_mes_resultado(
+    arquivos_preenchidos: dict, meses_existentes: dict, mes_planograma: str, mes_de_hoje: str
+) -> dict:
+    """Monta o que o pop-up de mês mostra: o mês sugerido e, se for o caso, um
+    aviso sobre o período lido do rodapé do Retrato."""
+    aviso, mes_do_retrato = None, None
+    if mr.RETRATO in arquivos_preenchidos:
+        lido = dl.extrair_periodo_retrato(io.BytesIO(arquivos_preenchidos[mr.RETRATO].getvalue()))
+        if lido is None:
+            aviso = (
+                "Não encontramos o período de vendas no rodapé do Retrato (\"Filtros aplicados\"). "
+                "Confira o mês abaixo."
+            )
+        elif lido[0].strftime("%Y-%m") < mes_planograma:
+            aviso = (
+                f"O rodapé do Retrato indica vendas de {lido[0]:%d/%m/%Y} a {lido[1]:%d/%m/%Y}, antes do "
+                f"mês do planograma ({styles.mes_legivel(mes_planograma)}). Confira se é o arquivo certo."
+            )
+        else:
+            mes_do_retrato = lido[0].strftime("%Y-%m")
+    rotulos = [_ROTULOS_ARQUIVOS_UPLOAD[c] for c in mr.CHAVES if c in arquivos_preenchidos]
     return {
-        "inicio": inicio.isoformat(),
-        "fim": fim.isoformat(),
-        "origem": origem,
-        "ano_mes": inicio.strftime("%Y-%m"),
+        "arquivos": " e ".join(rotulos),
+        "aviso": aviso,
+        "mes_planograma": mes_planograma,
+        "sugerido": mr.mes_sugerido(mes_do_retrato, meses_existentes, mes_planograma, mes_de_hoje),
     }
 
 
-def _periodo_e_mes_inteiro(inicio: date, fim: date) -> bool:
-    proximo_mes = (inicio.replace(day=28) + timedelta(days=4)).replace(day=1)
-    return inicio.day == 1 and fim == proximo_mes - timedelta(days=1)
-
-
-def _rotulo_periodo_retrato(periodo: dict) -> str | None:
-    """'Julho 2026' quando o período é um mês inteiro; '01/07/2026 a
-    15/07/2026' quando não é. None se o dict estiver malformado."""
-    try:
-        inicio = date.fromisoformat(periodo["inicio"])
-        fim = date.fromisoformat(periodo["fim"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if _periodo_e_mes_inteiro(inicio, fim):
-        return styles.mes_legivel(inicio.strftime("%Y-%m"))
-    return f"{inicio:%d/%m/%Y} a {fim:%d/%m/%Y}"
-
-
-def _periodo_retrato_para_envio(conteudo: bytes) -> dict | None:
-    """Período do Retrato que está sendo enviado: o do próprio arquivo;
-    se ele não tiver, o mês informado no pop-up (_dialog_mes_retrato); se
-    nenhum dos dois, None — e aí quem chama não grava nada e abre o
-    pop-up."""
-    mes_informado = st.session_state.pop("_upload_mes_retrato_informado", None)
-    lido = dl.extrair_periodo_retrato(io.BytesIO(conteudo))
-    if lido:
-        return _montar_periodo_retrato(lido[0], lido[1], "arquivo")
-    if mes_informado:
-        ano, mes = (int(p) for p in mes_informado.split("-"))
-        inicio = date(ano, mes, 1)
-        fim = (inicio.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
-        return _montar_periodo_retrato(inicio, fim, "informado")
-    return None
-
-
-def _fechar_dialog_mes_retrato() -> None:
-    st.session_state.pop("_upload_pedir_mes_retrato", None)
-
-
-@st.dialog("Qual o mês do Retrato de Vendas?", on_dismiss=_fechar_dialog_mes_retrato)
-def _dialog_mes_retrato() -> None:
-    """Aberto quando o Retrato de Vendas enviado não traz o período de
-    vendas no rodapé ("Filtros aplicados"). Nada foi gravado ainda:
-    confirmar reenvia o lote inteiro sozinho, já com o mês escolhido;
-    cancelar (ou fechar pelo X, ver on_dismiss) não envia nada. O pedido
-    (_upload_pedir_mes_retrato) fica guardado enquanto o pop-up estiver
-    aberto e só é limpo por uma dessas três saídas."""
-    st.write(
-        "Não encontramos o período de vendas no arquivo do **Retrato de Vendas** "
-        "(normalmente ele aparece no rodapé, em \"Filtros aplicados\"). "
-        "Informe a qual mês as vendas desse arquivo se referem."
-    )
-    opcoes = []
-    ano, mes = map(int, selecao_loja.mes_atual().split("-"))
-    for _ in range(6):
-        opcoes.append(f"{ano:04d}-{mes:02d}")
-        ano, mes = (ano - 1, 12) if mes == 1 else (ano, mes - 1)
-    # Padrão = mês anterior: o Retrato costuma ser de um mês já fechado.
-    mes_escolhido = st.selectbox("Mês das vendas", opcoes, index=1, format_func=styles.mes_legivel)
-    c1, c2 = st.columns(2)
-    if c1.button("Confirmar e enviar", type="primary", key="retrato_mes_confirmar", width="stretch"):
-        _fechar_dialog_mes_retrato()
-        st.session_state["_upload_mes_retrato_informado"] = mes_escolhido
-        st.session_state["_upload_reenviar"] = True
-        st.rerun()
-    if c2.button("Cancelar", key="retrato_mes_cancelar", width="stretch"):
-        _fechar_dialog_mes_retrato()
-        st.rerun()
+def _texto_meses_enviados(meses: dict) -> str:
+    """Lista "Já enviados" do Upload, um mês por linha."""
+    linhas = []
+    for mes, arquivos in sorted(meses.items(), reverse=True):
+        partes = [
+            f"{_ROTULO_FALTA[c]} {':green[:material/check:]' if c in arquivos else ':orange[falta]'}"
+            for c in mr.CHAVES
+        ]
+        linhas.append(f"- **{styles.mes_legivel(mes)}**: {' · '.join(partes)}")
+    return "Já enviados para o resultado da ação:\n" + "\n".join(linhas)
 
 
 def _validar_mapa_farmacia_upload(conteudo: bytes) -> list[dict]:
@@ -945,6 +1017,7 @@ def pagina_upload() -> None:
                 st.markdown(texto_destino)
 
         arquivos_existentes_destino = None
+        meses_existentes = {}
         if loja_destino:
             try:
                 inventario_destino = _descobrir_inventario_cache(storage, st.session_state["versao_cache"])
@@ -954,6 +1027,9 @@ def pagina_upload() -> None:
             ciclo_destino = inventario_destino.get(loja_destino, {}).get(ano_mes_destino)
             if ciclo_destino:
                 arquivos_existentes_destino = ciclo_destino.get("arquivos", {})
+                meses_existentes = mr.meses_do_ciclo(
+                    ciclo_destino.get("arquivos_resultado", []), ciclo_destino.get("metadata"), ano_mes_destino
+                )
 
         mes_e_o_atual = ano_mes_destino == mes_de_hoje
         chaves_arquivos = selecao_loja.arquivos_do_upload(
@@ -982,9 +1058,11 @@ def pagina_upload() -> None:
                     key=f"upload_arquivo_{chave}",
                     help=f"Formatos aceitos: {', '.join(e.upper() for e in extensoes_aceitas)}.",
                 )
+        if meses_existentes and any(c in chaves_arquivos for c in mr.CHAVES):
+            st.caption(_texto_meses_enviados(meses_existentes))
 
-        # "_upload_reenviar": o pop-up do mês do Retrato (ver
-        # _dialog_mes_retrato) pede o mesmo envio de novo depois de
+        # "_upload_reenviar": o pop-up do mês do resultado (ver
+        # _dialog_mes_resultado) pede o mesmo envio de novo depois de
         # confirmado — os arquivos continuam selecionados nos campos.
         enviar = st.button("Enviar arquivos", type="primary", key="upload_botao_enviar")
         if st.session_state.pop("_upload_reenviar", False):
@@ -994,18 +1072,24 @@ def pagina_upload() -> None:
                 chave: arquivo for chave, arquivo in arquivos_selecionados.items() if arquivo is not None
             }
             retrato_periodo = None
+            mes_resultado = None
             if not loja_destino:
                 st.warning("Preencha o código da loja antes de enviar.")
             elif not arquivos_preenchidos:
                 st.warning("Selecione ao menos um arquivo antes de enviar.")
-            elif "retrato_vendas" in arquivos_preenchidos and (
-                retrato_periodo := _periodo_retrato_para_envio(arquivos_preenchidos["retrato_vendas"].getvalue())
+            elif any(c in arquivos_preenchidos for c in mr.CHAVES) and (
+                mes_resultado := st.session_state.pop("_upload_mes_resultado_informado", None)
             ) is None:
-                # Retrato sem período no arquivo e sem mês informado: NADA
-                # do lote é gravado agora — o pop-up abaixo pergunta o mês
-                # e reenvia tudo sozinho.
-                st.session_state["_upload_pedir_mes_retrato"] = True
+                # Retrato ou Estoque atualizado sem mês confirmado: NADA do
+                # lote é gravado agora — o pop-up abaixo pergunta o mês e
+                # reenvia tudo sozinho.
+                st.session_state["_upload_pedir_mes_resultado"] = _pedido_mes_resultado(
+                    arquivos_preenchidos, meses_existentes, ano_mes_destino, mes_de_hoje
+                )
             else:
+                if mr.RETRATO in arquivos_preenchidos:
+                    lido = dl.extrair_periodo_retrato(io.BytesIO(arquivos_preenchidos[mr.RETRATO].getvalue()))
+                    retrato_periodo = {**mr.periodo_para_envio(mes_resultado, lido), "mes": mes_resultado}
                 ano_mes = ano_mes_destino
                 loja_limpa = loja_destino
 
@@ -1041,11 +1125,33 @@ def pagina_upload() -> None:
                     itens_ciclo_upload = storage.listar_pasta(caminho_ciclo_upload)
                 except ArquivoNaoEncontradoError:
                     itens_ciclo_upload = []
+                # Retrato e Estoque atualizado: um arquivo por mês, com o mês
+                # no nome. O conflito é só com o arquivo do MESMO mês (com mês
+                # no nome ou legado).
+                meses_ciclo_upload = {}
+                if mes_resultado:
+                    meses_ciclo_upload = mr.meses_do_ciclo(
+                        [(i.nome, i.caminho_completo) for i in itens_ciclo_upload if not i.e_pasta],
+                        _ler_metadata_ciclo(caminho_ciclo_upload), ano_mes,
+                    )
                 for chave, arquivo in arquivos_preenchidos.items():
                     nome_base = config.FILE_SPECS[chave]["basenames"][0]
                     extensao = Path(arquivo.name).suffix.lower()
                     caminho_destino = f"{caminho_ciclo_upload}/{nome_base}{extensao}"
                     conteudo = arquivo.getvalue()
+                    if chave in mr.CHAVES:
+                        caminho_destino = f"{caminho_ciclo_upload}/{mr.nome_arquivo(chave, mes_resultado, extensao)}"
+                        existente_mes = meses_ciclo_upload.get(mes_resultado, {}).get(chave)
+                        if existente_mes is not None:
+                            conflitos[chave] = {
+                                "caminho": caminho_destino,
+                                "conteudo": conteudo,
+                                "caminho_antigo": existente_mes.caminho,
+                                "mes": mes_resultado,
+                            }
+                        else:
+                            sem_conflito[chave] = {"caminho": caminho_destino, "conteudo": conteudo}
+                        continue
                     # Conflito = já existe um arquivo desta chave em
                     # QUALQUER extensão aceita (não só na extensão do
                     # arquivo enviado agora) — senão reenviar "foto_antes"
@@ -1109,7 +1215,7 @@ def pagina_upload() -> None:
                 if retrato_periodo:
                     inicio = date.fromisoformat(retrato_periodo["inicio"])
                     fim = date.fromisoformat(retrato_periodo["fim"])
-                    if not _periodo_e_mes_inteiro(inicio, fim):
+                    if not mr.e_mes_inteiro(inicio, fim):
                         avisos.append(
                             f"O Retrato de Vendas cobre de {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}, que não é "
                             "um mês completo. O Resultado da ação compara com a média MENSAL de "
@@ -1144,9 +1250,9 @@ def pagina_upload() -> None:
     for aviso in st.session_state.get("_upload_avisos") or []:
         st.warning(aviso)
 
-    # Retrato sem período no arquivo: pergunta o mês (nada foi gravado).
-    if st.session_state.get("_upload_pedir_mes_retrato"):
-        _dialog_mes_retrato()
+    # Retrato ou Estoque atualizado: pergunta o mês (nada foi gravado).
+    if st.session_state.get("_upload_pedir_mes_resultado"):
+        _dialog_mes_resultado(st.session_state["_upload_pedir_mes_resultado"])
 
     # Aviso didático (não-bloqueante — o arquivo já foi salvo) sobre
     # colisões de (módulo, posição) no Mapa da Farmácia recém-enviado. Ver
@@ -1160,8 +1266,9 @@ def pagina_upload() -> None:
         loja_pend, ano_mes_pend = st.session_state["_upload_ciclo_pendente"]
         for chave in list(conflitos_pendentes.keys()):
             info = conflitos_pendentes[chave]
+            de_mes = f" de **{styles.mes_legivel(info['mes'])}**" if info.get("mes") else ""
             st.warning(
-                f"Já existe um arquivo enviado para **{_ROTULOS_ARQUIVOS_UPLOAD[chave]}** em "
+                f"Já existe um arquivo enviado para **{_ROTULOS_ARQUIVOS_UPLOAD[chave]}**{de_mes} em "
                 f"`{loja_pend}/{ano_mes_pend}`. Deseja substituir?"
             )
             c1, c2 = st.columns(2)
@@ -2242,29 +2349,71 @@ def pagina_conferencia() -> None:
             f"{', '.join(e.ids_encontrados)}."
         )
 
+    for falha in st.session_state.pop("_resultado_falha_remocao", None) or []:
+        st.error(f"Falha ao remover: {falha}")
+
     if erro_resultado:
         st.error(erro_resultado)
-    elif not dados_resultado["retrato_presente"] or not dados_resultado["estoque_atualizado_presente"]:
-        faltando = []
-        if not dados_resultado["retrato_presente"]:
-            faltando.append("**Retrato de Vendas**")
-        if not dados_resultado["estoque_atualizado_presente"]:
-            faltando.append("**Estoque atualizado**")
-        st.info(f"Falta {' e '.join(faltando)} deste mês para ver o resultado da ação.")
+        return
+
+    meses = dados_resultado["meses"]
+    if not meses:
+        st.info("Falta **Retrato de Vendas** e **Estoque atualizado** para ver o resultado da ação.")
         if st.button("Enviar agora", key="conferencia_enviar_agora", type="primary"):
             _abrir_upload(loja, ciclo_selecionado.partition("/")[2])
-    else:
-        rotulo_depois, fim_periodo = _periodo_depois(dados_resultado["periodo"], metadata_ciclo)
-        resultado = ra.montar_resultado_acao(
-            mapa_df,
-            dados_resultado["estoque_resultado_df"],
-            dados_resultado["retrato_df"],
-            dados_resultado["estoque_atualizado_df"],
-            fim_periodo,
+        return
+
+    # Um resultado por mês completo, todos contra o mesmo "antes".
+    mes_planograma = ciclo_selecionado.split("/")[-1]
+    resultados = {
+        mes: ra.montar_resultado_acao(
+            mapa_df, dados_resultado["estoque_resultado_df"], info["retrato_df"],
+            info["estoque_atualizado_df"], info["periodo"][1],
         )
-        mes_planograma = styles.mes_legivel(ciclo_selecionado.split("/")[-1])
-        rotulo_antes = f"média mensal dos 3 meses do Estoque de {mes_planograma}"
-        _renderizar_resultado_acao(resultado, rotulo_antes, rotulo_depois, ciclo_selecionado)
+        for mes, info in meses.items()
+        if not mr.faltando(info["arquivos"])
+    }
+    if resultados:
+        linhas_evolucao = [
+            {
+                "mes": styles.mes_legivel(mes),
+                "marcas": _marcas_do_mes(mes, mes_planograma, info["periodo"]),
+                "antes": resultados[mes].gondola.faturamento_antes if mes in resultados else None,
+                "depois": resultados[mes].gondola.faturamento_depois if mes in resultados else None,
+                "falta": [_ROTULO_FALTA[c] for c in mr.faltando(info["arquivos"])],
+            }
+            for mes, info in meses.items()
+        ]
+        st.markdown(resultado_tela.evolucao_html(linhas_evolucao), unsafe_allow_html=True)
+
+    # Seletor: do mais novo ao mais antigo; abre no mais recente completo.
+    opcoes = sorted(meses, reverse=True)
+    padrao = next((m for m in opcoes if m in resultados), opcoes[0])
+    chave_mes = f"resultado_mes::{ciclo_selecionado}"
+    if st.session_state.get(chave_mes) not in opcoes:
+        st.session_state[chave_mes] = padrao
+    c_mes, c_remover = st.columns([0.75, 0.25], vertical_alignment="bottom")
+    with c_mes:
+        mes = st.selectbox(
+            "Mês do depois", opcoes, key=chave_mes,
+            format_func=lambda m: _rotulo_opcao_mes(m, meses[m]),
+        )
+    with c_remover:
+        if st.button("Remover este mês", key=f"resultado_remover::{ciclo_selecionado}", width="stretch"):
+            _dialog_remover_mes(ciclo_selecionado, mes, meses[mes]["arquivos"])
+
+    info = meses[mes]
+    falta = mr.faltando(info["arquivos"])
+    if falta:
+        nomes = " e ".join(f"**{_ROTULO_FALTA[c]}**" for c in falta)
+        st.info(f"Falta {nomes} de {styles.mes_legivel(mes)} para ver o resultado deste mês.")
+        if st.button("Enviar agora", key="conferencia_enviar_agora", type="primary"):
+            _abrir_upload(loja, mes_planograma)
+        return
+
+    rotulo_depois = f"vendas de {_rotulo_periodo(*info['periodo'])}"
+    rotulo_antes = f"média mensal dos 3 meses do Estoque de {styles.mes_legivel(mes_planograma)}"
+    _renderizar_resultado_acao(resultados[mes], rotulo_antes, rotulo_depois, ciclo_selecionado)
 
 
 # ---------------------------------------------------------------------------

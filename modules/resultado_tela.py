@@ -73,7 +73,8 @@ SITUACOES = {
 
 EXPLICACAO = f"""
 - **Antes:** vendas dos 3 meses do Estoque do mês do planograma, divididas por 3.
-- **Depois:** vendas exatas do Retrato de Vendas, no período lido do próprio arquivo.
+- **Depois:** vendas exatas do Retrato de Vendas do mês escolhido, sem converter para média. Um mês parcial fica marcado e tende a parecer queda.
+- **Vários meses:** cada mês tem o seu Retrato de Vendas e o seu Estoque atualizado, e todos são comparados com o mesmo Antes.
 - **Preço do Antes:** o do Estoque. Se o produto estava sem estoque no dia do planograma, o do Retrato. Sem preço em nenhum dos dois, ele conta R$ 0 no Antes.
 - **Faturamento da gôndola:** faturamento depois menos faturamento antes, só com produtos do Mapa. Compara a gôndola com ela mesma, sem descontar o movimento do resto da loja.
 - **Cresceu ou Caiu:** diferença de pelo menos {config.RESULTADO_VARIACAO_MIN_UNIDADES} unidade e {config.RESULTADO_VARIACAO_MIN_PCT}%. Abaixo disso, o produto fica como Estável.
@@ -238,6 +239,53 @@ def cartao_principal_html(resultado: ra.ResultadoAcao) -> str:
     return (
         f'<div class="mdf-ra-cartao"><div class="mdf-ra-principal">{principal}</div>'
         f'{_comparacao_html(resultado)}</div>'
+    )
+
+
+# ---------------------------------------------------------------------------
+# Evolução mês a mês
+# ---------------------------------------------------------------------------
+
+def _variacao_mes(antes: float, depois: float) -> str:
+    diferenca = depois - antes
+    if round(diferenca) == 0:
+        texto, classe = "R$ 0", "mdf-ra-suave"
+    else:
+        sinal = "+" if diferenca > 0 else ""
+        texto = f"{sinal}{_rs(diferenca)}"
+        classe = "mdf-ra-positivo" if diferenca > 0 else "mdf-ra-negativo"
+    if antes > 0:
+        texto += f" · {_pct_com_sinal(depois / antes - 1)}"
+    return f'<td class="mdf-ra-num mdf-ra-forte {classe}">{texto}</td>'
+
+
+def evolucao_html(linhas: list[dict]) -> str:
+    """Quadro com um mês por linha, do mais antigo ao mais novo. Cada linha:
+    {"mes": rótulo, "marcas": [textos], "antes"/"depois": R$ (None quando
+    falta arquivo), "falta": [nomes dos arquivos que faltam]}. Cada mês usa o
+    próprio "antes", o mesmo do detalhe do mês (o preço pode vir do Retrato
+    daquele mês)."""
+    corpo = []
+    for linha in linhas:
+        marcas = "".join(
+            f' <span class="mdf-chip mdf-chip-neutro mdf-ra-marca">{escape(m)}</span>' for m in linha["marcas"]
+        )
+        mes = f'<td class="mdf-ra-produto">{escape(linha["mes"])}{marcas}</td>'
+        if linha["falta"]:
+            texto = "Falta " + " e ".join(linha["falta"])
+            corpo.append(f'<tr>{mes}<td class="mdf-ra-suave" colspan="3">{escape(texto)}</td></tr>')
+            continue
+        corpo.append(
+            f'<tr>{mes}<td class="mdf-ra-num">{_rs(linha["antes"])}</td>'
+            f'<td class="mdf-ra-num">{_rs(linha["depois"])}</td>{_variacao_mes(linha["antes"], linha["depois"])}</tr>'
+        )
+    dica = _dica("Faturamento por mês, só com produtos do Mapa. Antes é a média mensal do Estoque do mês do planograma.")
+    return (
+        f'{titulo_secao_html("Evolução mês a mês", "calendario")}'
+        '<div class="mdf-ra-tabela-caixa"><table class="mdf-ra-tabela mdf-ra-evolucao"><thead><tr>'
+        f'<th>Mês {dica}</th><th class="mdf-ra-num">Antes</th><th class="mdf-ra-num">Depois</th>'
+        '<th class="mdf-ra-num">Variação</th>'
+        f'</tr></thead><tbody>{"".join(corpo)}</tbody></table></div>'
     )
 
 
